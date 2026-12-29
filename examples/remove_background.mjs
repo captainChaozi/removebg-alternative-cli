@@ -1,49 +1,50 @@
-// Zero-dependency Node.js 18+ example for iLoveAIImg background removal (Streamable HTTP MCP)
-// Usage: ILOVEAIIMG_API_KEY=sk_... node examples/remove_background.mjs https://example.com/product.jpg
+// Zero-dependency Node.js 18+ drop-in example for POST https://iloveaiimg.com/api/v1.0/removebg
+// Usage: ILOVEAIIMG_API_KEY=sk_... node examples/remove_background.mjs input.jpg output.png
 
-const ENDPOINT = "https://iloveaiimg.com/api/mcp";
+import fs from "node:fs/promises";
+import path from "node:path";
+
 const apiKey = process.env.ILOVEAIIMG_API_KEY;
-const imageUrl = process.argv[2];
+const input = process.argv[2];
+const output = process.argv[3] || "output.png";
 
-if (!apiKey || !imageUrl) {
-  console.error("Usage: ILOVEAIIMG_API_KEY=sk_... node examples/remove_background.mjs https://example.com/item.jpg");
+if (!apiKey || !input) {
+  console.error("Usage: ILOVEAIIMG_API_KEY=sk_... node examples/remove_background.mjs <file_or_https_url> [output.png]");
   process.exit(1);
 }
 
-async function callTool(name, args) {
-  const res = await fetch(ENDPOINT, {
+let res;
+if (input.startsWith("https://")) {
+  res = await fetch("https://iloveaiimg.com/api/v1.0/removebg", {
     method: "POST",
     headers: {
+      "X-Api-Key": apiKey,
       "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-      Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: Date.now(),
-      method: "tools/call",
-      params: { name, arguments: args },
-    }),
+    body: JSON.stringify({ image_url: input, size: "auto" }),
   });
-  const json = await res.json();
-  if (json.error) throw new Error(`MCP error ${json.error.code}: ${json.error.message}`);
-  const result = json.result;
-  if (result.structuredContent) return result.structuredContent;
-  const text = result.content?.find((c) => c.type === "text")?.text;
-  return text ? JSON.parse(text) : result;
+} else {
+  const bytes = await fs.readFile(input);
+  const ext = path.extname(input).toLowerCase();
+  const mime = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+  const form = new FormData();
+  form.append("image_file", new Blob([bytes], { type: mime }), path.basename(input));
+  form.append("size", "auto");
+  res = await fetch("https://iloveaiimg.com/api/v1.0/removebg", {
+    method: "POST",
+    headers: { "X-Api-Key": apiKey },
+    body: form,
+  });
 }
 
-const estimate = await callTool("estimate_cost", { operation: "remove_background" });
-console.log("Estimated credits:", estimate);
+if (!res.ok) {
+  throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+}
 
-let job = await callTool("remove_background", {
-  image: { image_url: imageUrl },
-  wait_seconds: 15,
+await fs.writeFile(output, Buffer.from(await res.arrayBuffer()));
+console.log("Saved", output, {
+  creditsCharged: res.headers.get("x-credits-charged"),
+  width: res.headers.get("x-width"),
+  height: res.headers.get("x-height"),
+  taskId: res.headers.get("x-task-id"),
 });
-
-while (!job.image_url && job.task_id && !["failed", "error"].includes(String(job.status).toLowerCase())) {
-  await new Promise((r) => setTimeout(r, 2500));
-  job = await callTool("get_task_status", { task_id: job.task_id });
-}
-
-console.log("Result:", job);

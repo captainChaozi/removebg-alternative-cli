@@ -1,0 +1,191 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "iLoveAIImg Remove.bg-Compatible API",
+    "version": "1.0.0",
+    "description": "Drop-in replacement for the core api.remove.bg/v1.0/removebg image-to-transparent-PNG workflow and /v1.0/account balance endpoint. 11 credits per full-resolution transparent PNG (one-time never-expiring packs from $4.90 / ~$0.049 down to ~$0.039), 45s synchronous wait, Ideogram-to-Bria automatic fallback, and automatic refunds on failed tasks. Docs: https://iloveaiimg.com/api-docs",
+    "contact": {
+      "name": "iLoveAIImg Support",
+      "email": "support@iloveaiimg.com",
+      "url": "https://iloveaiimg.com/api-docs"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://iloveaiimg.com/api",
+      "description": "Production API"
+    }
+  ],
+  "security": [
+    { "XApiKeyAuth": [] },
+    { "BearerAuth": [] }
+  ],
+  "paths": {
+    "/v1.0/removebg": {
+      "post": {
+        "operationId": "removeBackground",
+        "summary": "Remove image background (transparent PNG)",
+        "description": "Removes the background from one PNG, JPEG, or WebP image (up to 10 MB / 40 MP) and returns full-resolution transparent PNG bytes (or base64 JSON when Accept: application/json is sent). Unsupported mutating remove.bg options (bg_color, bg_image_*, crop=true, crop_margin, scale, position, roi, add_shadow=true, channels=alpha, jpg/webp/zip) return HTTP 400.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 8,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]+$"
+            },
+            "description": "Optional idempotency key so retries never double-charge."
+          },
+          {
+            "name": "Accept",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": ["image/png", "application/json"],
+              "default": "image/png"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "image_file": { "type": "string", "format": "binary", "description": "PNG, JPEG, or WebP image (max 10 MB / 40 MP)." },
+                  "image_url": { "type": "string", "format": "uri", "description": "Public https:// image URL." },
+                  "image_file_b64": { "type": "string", "description": "Raw base64 or data URI (max 10 MB decoded)." },
+                  "size": { "type": "string", "default": "auto", "description": "Accepted remove.bg size hint; always returns full-resolution transparent PNG." },
+                  "type": { "type": "string", "default": "auto" },
+                  "type_level": { "type": "string" },
+                  "format": { "type": "string", "enum": ["auto", "png"], "default": "png" },
+                  "channels": { "type": "string", "enum": ["rgba"], "default": "rgba" }
+                }
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "image_url": { "type": "string", "format": "uri" },
+                  "image_file_b64": { "type": "string" },
+                  "size": { "type": "string", "default": "auto" },
+                  "type": { "type": "string", "default": "auto" },
+                  "format": { "type": "string", "enum": ["auto", "png"], "default": "png" },
+                  "channels": { "type": "string", "enum": ["rgba"], "default": "rgba" }
+                }
+              }
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "image_url": { "type": "string", "format": "uri" },
+                  "image_file_b64": { "type": "string" },
+                  "size": { "type": "string", "default": "auto" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Transparent PNG image (or JSON result_b64 payload if Accept: application/json).",
+            "headers": {
+              "X-Credits-Charged": { "schema": { "type": "integer" } },
+              "X-Width": { "schema": { "type": "integer" } },
+              "X-Height": { "schema": { "type": "integer" } },
+              "X-Task-Id": { "schema": { "type": "string" } },
+              "X-Image-Url": { "schema": { "type": "string", "format": "uri" } },
+              "X-Type": { "schema": { "type": "string" } }
+            },
+            "content": {
+              "image/png": { "schema": { "type": "string", "format": "binary" } },
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "properties": {
+                        "result_b64": { "type": "string" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" },
+                        "task_id": { "type": "string" },
+                        "asset_id": { "type": "string" },
+                        "image_url": { "type": "string", "format": "uri" },
+                        "credits_charged": { "type": "integer" }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": { "$ref": "#/components/responses/RemoveBgError" },
+          "401": { "$ref": "#/components/responses/RemoveBgError" },
+          "402": { "$ref": "#/components/responses/RemoveBgError" },
+          "403": { "$ref": "#/components/responses/RemoveBgError" },
+          "409": { "$ref": "#/components/responses/RemoveBgError" },
+          "415": { "$ref": "#/components/responses/RemoveBgError" },
+          "429": { "$ref": "#/components/responses/RemoveBgError" },
+          "502": { "$ref": "#/components/responses/RemoveBgError" },
+          "503": { "$ref": "#/components/responses/RemoveBgError" },
+          "504": { "$ref": "#/components/responses/RemoveBgError" }
+        }
+      }
+    },
+    "/v1.0/account": {
+      "get": {
+        "operationId": "getAccount",
+        "summary": "Get credit balance (remove.bg JSON:API format)",
+        "responses": {
+          "200": {
+            "description": "Account credit balance including data.attributes.credits, api.free_calls, and iloveaiimg balance breakdown.",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          },
+          "401": { "$ref": "#/components/responses/RemoveBgError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "XApiKeyAuth": { "type": "apiKey", "in": "header", "name": "X-Api-Key" },
+      "BearerAuth": { "type": "http", "scheme": "bearer" }
+    },
+    "responses": {
+      "RemoveBgError": {
+        "description": "Standard remove.bg error envelope.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "errors": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "title": { "type": "string" },
+                      "code": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

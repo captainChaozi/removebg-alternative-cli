@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Zero-dependency CLI to migrate from the shut-down remove.bg API (Dec 1, 2026)
-to iLoveAIImg's pay-as-you-go background removal endpoint (Streamable HTTP MCP).
+"""Zero-dependency CLI to migrate off the shut-down remove.bg API (Dec 1, 2026)
+to iLoveAIImg's drop-in remove.bg-compatible REST API (v1.0).
 
-Works with Python 3.8+ standard library only (no pip install required).
+Uses Python 3.8+ standard library only (no pip install required).
 
 Usage:
   python3 migrate_removebg.py check
   python3 migrate_removebg.py scan ./my-project
-  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py balance
-  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py estimate
-  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout photo.jpg -o cutout.png
-  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout https://example.com/item.jpg -o cutout.png
+  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py account
+  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout photo.jpg -o out.png
+  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout https://example.com/item.jpg -o out.png
+  ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout photo.jpg --json
 """
 from __future__ import annotations
 
@@ -21,17 +21,24 @@ import mimetypes
 import os
 import re
 import sys
-import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-ENDPOINT = os.environ.get("ILOVEAIIMG_MCP_URL", "https://iloveaiimg.com/api/mcp")
-MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB limit enforced by the API
+API_BASE = os.environ.get("ILOVEAIIMG_API_BASE", "https://iloveaiimg.com/api").rstrip("/")
+REMOVEBG_URL = f"{API_BASE}/v1.0/removebg"
+ACCOUNT_URL = f"{API_BASE}/v1.0/account"
+MCP_URL = f"{API_BASE}/mcp"
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB / 40 MP limit
 SUPPORTED_MIMES = {"image/png", "image/jpeg", "image/webp"}
-SCAN_EXTENSIONS = {".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".php", ".rb", ".go", ".java", ".cs", ".sh", ".env", ".yml", ".yaml", ".json", ".toml"}
+SCAN_EXTENSIONS = {
+    ".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx",
+    ".php", ".rb", ".go", ".java", ".cs", ".sh", ".env",
+    ".yml", ".yaml", ".json", ".toml",
+}
 IGNORE_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next"}
 LEGACY_PATTERNS = [
     ("api.remove.bg endpoint", re.compile(r"api\.remove\.bg", re.I)),
@@ -41,77 +48,42 @@ LEGACY_PATTERNS = [
 ]
 
 
-def _rpc(method: str, params: Optional[Dict[str, Any]] = None, api_key: Optional[str] = None, timeout: int = 45) -> Dict[str, Any]:
-    payload = {
-        "jsonrpc": "2.0",
-        "id": str(uuid.uuid4())[:8],
-        "method": method,
-        "params": params or {},
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        "User-Agent": "removebg-alternative-cli/1.0",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    req = urllib.request.Request(
-        ENDPOINT,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
+def encode_multipart(fields: Dict[str, str], file_field: str, filename: str, mime: str, data: bytes) -> Tuple[str, bytes]:
+    """Build a standard multipart/form-data payload using stdlib only."""
+    boundary = f"----iLoveAIImg{uuid.uuid4().hex}"
+    chunks: List[bytes] = []
+    for k, v in fields.items():
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    safe_name = filename.replace('"', "")
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_name}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        + data
+        + b"\r\n"
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:600]
-        raise RuntimeError(f"HTTP {exc.code} from {ENDPOINT}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Network error calling {ENDPOINT}: {exc.reason}") from exc
-
-    # Support both plain JSON and SSE ("data: {...}") responses.
-    text = raw.strip()
-    if text.startswith("data:") or "\ndata:" in text:
-        data_lines = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-        text = data_lines[-1] if data_lines else text
-    parsed = json.loads(text)
-    if "error" in parsed:
-        err = parsed["error"]
-        raise RuntimeError(f"MCP error {err.get('code')}: {err.get('message')}")
-    return parsed.get("result", {})
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return f"multipart/form-data; boundary={boundary}", b"".join(chunks)
 
 
-def _call_tool(name: str, arguments: Dict[str, Any], api_key: str) -> Dict[str, Any]:
-    result = _rpc("tools/call", {"name": name, "arguments": arguments}, api_key=api_key)
-    if result.get("isError"):
-        raise RuntimeError(f"Tool '{name}' failed: {json.dumps(result, ensure_ascii=False)[:600]}")
-    if isinstance(result.get("structuredContent"), dict):
-        return result["structuredContent"]
-    for item in result.get("content", []):
-        if item.get("type") == "text":
-            txt = item.get("text", "")
-            try:
-                return json.loads(txt)
-            except json.JSONDecodeError:
-                return {"text": txt}
-    return result
-
-
-def build_image_arg(source: str) -> Dict[str, str]:
-    """Convert a public HTTPS URL or local image path into the MCP `image` object."""
+def build_image_request(source: str, size: str = "auto") -> Tuple[str, bytes]:
+    """Return (Content-Type, body_bytes) for either a local file or public HTTPS URL."""
     if source.startswith("https://"):
-        return {"image_url": source}
+        body = json.dumps({"image_url": source, "size": size}).encode("utf-8")
+        return "application/json", body
     if source.startswith("http://"):
         raise ValueError("image_url must use https:// (or pass a local file path instead)")
 
     path = Path(source).expanduser()
     if not path.is_file():
         raise FileNotFoundError(f"Image file not found: {path}")
-    size = path.stat().st_size
-    if size > MAX_IMAGE_BYTES:
-        raise ValueError(f"Image exceeds 10 MB limit ({size:,} bytes): {path}")
+    file_size = path.stat().st_size
+    if file_size > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image exceeds 10 MB limit ({file_size:,} bytes): {path}")
 
     mime, _ = mimetypes.guess_type(path.name)
     if mime == "image/jpg":
@@ -119,8 +91,7 @@ def build_image_arg(source: str) -> Dict[str, str]:
     if mime not in SUPPORTED_MIMES:
         raise ValueError(f"Unsupported image format '{mime}' (expected PNG, JPEG, or WebP)")
 
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return {"data_url": f"data:{mime};base64,{encoded}"}
+    return encode_multipart({"size": size}, "image_file", path.name, mime, path.read_bytes())
 
 
 def scan_directory(root: Path) -> List[Tuple[str, int, str, str]]:
@@ -157,31 +128,69 @@ def _require_key(args: argparse.Namespace) -> str:
     return key
 
 
-def _download_file(url: str, dest: Path) -> None:
-    req = urllib.request.Request(url, headers={"User-Agent": "removebg-alternative-cli/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(resp.read())
+def _http_call(url: str, method: str = "GET", headers: Optional[Dict[str, str]] = None, data: Optional[bytes] = None, timeout: int = 60) -> Tuple[int, Dict[str, str], bytes]:
+    hdrs = {"User-Agent": "removebg-alternative-cli/2.0"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
 def cmd_check(_args: argparse.Namespace) -> int:
-    init = _rpc(
-        "initialize",
-        {
+    # 1. Probe drop-in REST endpoints without an API key (expect HTTP 401 JSON errors[])
+    rb_status, _, rb_body = _http_call(REMOVEBG_URL, method="POST", timeout=20)
+    ac_status, _, ac_body = _http_call(ACCOUNT_URL, method="GET", timeout=20)
+
+    def _parse_json_safe(raw: bytes) -> Any:
+        try:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            return raw.decode("utf-8", errors="replace")[:300]
+
+    # 2. Optional MCP initialize handshake check
+    mcp_payload = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": "removebg-alternative-cli", "version": "1.0.0"},
+            "clientInfo": {"name": "removebg-alternative-cli", "version": "2.0.0"},
         },
+    }).encode("utf-8")
+    mcp_status, _, mcp_body = _http_call(
+        MCP_URL,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        data=mcp_payload,
+        timeout=20,
     )
-    tools = _rpc("tools/list", {})
-    names = [t.get("name") for t in tools.get("tools", [])]
-    print(json.dumps({
-        "endpoint": ENDPOINT,
-        "server": init.get("serverInfo"),
-        "tools_count": len(names),
-        "tools": names,
-    }, indent=2, ensure_ascii=False))
-    return 0
+
+    out = {
+        "rest_removebg": {
+            "url": REMOVEBG_URL,
+            "unauth_status": rb_status,
+            "ok_expect_401": rb_status == 401,
+            "body": _parse_json_safe(rb_body),
+        },
+        "rest_account": {
+            "url": ACCOUNT_URL,
+            "unauth_status": ac_status,
+            "ok_expect_401": ac_status == 401,
+            "body": _parse_json_safe(ac_body),
+        },
+        "mcp_endpoint": {
+            "url": MCP_URL,
+            "status": mcp_status,
+            "server": ((_parse_json_safe(mcp_body) or {}).get("result") or {}).get("serverInfo") if mcp_status == 200 else None,
+        },
+    }
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0 if (rb_status == 401 and ac_status == 401) else 1
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -193,89 +202,102 @@ def cmd_scan(args: argparse.Namespace) -> int:
     print(f"Found {len(hits)} legacy remove.bg reference(s) under {root}:\n")
     for rel, lineno, label, snippet in hits:
         print(f"  {rel}:{lineno}  [{label}]  {snippet}")
-    print("\nNext steps:")
-    print("  1. Create a pay-as-you-go API key at https://iloveaiimg.com/settings/apikeys")
-    print("  2. Test cutout locally: ILOVEAIIMG_API_KEY=sk_... python3 migrate_removebg.py cutout photo.jpg -o out.png")
-    print("  3. Or connect directly via MCP: https://iloveaiimg.com/mcp")
+    print("\n1-line migration:")
+    print("  Replace: https://api.remove.bg/v1.0/removebg")
+    print("  With:    https://iloveaiimg.com/api/v1.0/removebg")
+    print("  Key:     https://iloveaiimg.com/settings/apikeys (pass via X-Api-Key: sk_...)")
+    print("  Docs:    https://iloveaiimg.com/api-docs")
     return 0
 
 
-def cmd_balance(args: argparse.Namespace) -> int:
+def cmd_account(args: argparse.Namespace) -> int:
     key = _require_key(args)
-    res = _call_tool("get_account_balance", {}, key)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
-
-
-def cmd_estimate(args: argparse.Namespace) -> int:
-    key = _require_key(args)
-    res = _call_tool("estimate_cost", {"operation": "remove_background"}, key)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
+    status, _, raw = _http_call(ACCOUNT_URL, method="GET", headers={"X-Api-Key": key}, timeout=30)
+    text = raw.decode("utf-8", errors="replace")
+    try:
+        print(json.dumps(json.loads(text), indent=2, ensure_ascii=False))
+    except json.JSONDecodeError:
+        print(text)
+    return 0 if 200 <= status < 300 else 1
 
 
 def cmd_cutout(args: argparse.Namespace) -> int:
     key = _require_key(args)
-    image_obj = build_image_arg(args.source)
-    call_args: Dict[str, Any] = {
-        "image": image_obj,
-        "wait_seconds": min(max(args.wait_seconds, 0), 15),
+    content_type, body = build_image_request(args.source, size=args.size)
+    headers = {
+        "X-Api-Key": key,
+        "Content-Type": content_type,
+        "Accept": "application/json" if args.json else "image/png",
     }
     if args.idempotency_key:
-        call_args["idempotency_key"] = args.idempotency_key
+        headers["Idempotency-Key"] = args.idempotency_key
 
-    data = _call_tool("remove_background", call_args, key)
-    task_id = data.get("task_id") or data.get("taskId")
-    status = str(data.get("status", "")).lower()
-    image_url = data.get("image_url") or data.get("imageUrl")
+    status, resp_headers, raw = _http_call(REMOVEBG_URL, method="POST", headers=headers, data=body, timeout=args.timeout)
+    if status < 200 or status >= 300:
+        err_text = raw.decode("utf-8", errors="replace")
+        sys.stderr.write(f"HTTP {status} from {REMOVEBG_URL}: {err_text}\n")
+        if "x-task-id" in resp_headers:
+            sys.stderr.write(f"X-Task-Id: {resp_headers['x-task-id']}\n")
+        return 1
 
-    deadline = time.time() + args.timeout
-    while not image_url and task_id and status not in {"failed", "error", "canceled", "cancelled"}:
-        if time.time() >= deadline:
-            raise RuntimeError(f"Timed out waiting for task {task_id} (last status: {status})")
-        time.sleep(2.5)
-        data = _call_tool("get_task_status", {"task_id": task_id}, key)
-        status = str(data.get("status", "")).lower()
-        image_url = data.get("image_url") or data.get("imageUrl")
+    meta = {
+        "status": status,
+        "credits_charged": resp_headers.get("x-credits-charged"),
+        "width": resp_headers.get("x-width"),
+        "height": resp_headers.get("x-height"),
+        "task_id": resp_headers.get("x-task-id"),
+        "image_url": resp_headers.get("x-image-url"),
+    }
 
-    if status in {"failed", "error", "canceled", "cancelled"} or not image_url:
-        raise RuntimeError(f"Background removal did not produce an image: {json.dumps(data, ensure_ascii=False)}")
+    if args.json:
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+        if args.output and (payload.get("data") or {}).get("result_b64"):
+            out_path = Path(args.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(base64.b64decode(payload["data"]["result_b64"]))
+            meta["saved_to"] = str(out_path)
+            payload["data"]["result_b64"] = f"<written {out_path.stat().st_size} bytes to {out_path}>"
+        print(json.dumps({"headers": meta, "body": payload}, indent=2, ensure_ascii=False))
+        return 0
 
     if args.output:
         out_path = Path(args.output).expanduser()
-        _download_file(image_url, out_path)
-        data["saved_to"] = str(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(raw)
+        meta["saved_to"] = str(out_path)
+        meta["bytes"] = len(raw)
+    else:
+        meta["bytes"] = len(raw)
+        meta["note"] = "Pass -o output.png to save the transparent PNG bytes."
 
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+    print(json.dumps(meta, indent=2, ensure_ascii=False))
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Zero-dependency CLI to migrate from remove.bg API to iLoveAIImg pay-as-you-go background removal."
+        description="Zero-dependency CLI & scanner for the drop-in remove.bg-compatible REST API (iLoveAIImg v1.0)."
     )
     parser.add_argument("--api-key", help="iLoveAIImg API key (sk_...). Defaults to ILOVEAIIMG_API_KEY.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_check = sub.add_parser("check", help="Verify MCP endpoint handshake and live tool list (no API key needed).")
+    p_check = sub.add_parser("check", help="Verify REST v1.0 & MCP endpoints without an API key.")
     p_check.set_defaults(func=cmd_check)
 
     p_scan = sub.add_parser("scan", help="Scan a local project for legacy api.remove.bg references.")
     p_scan.add_argument("path", nargs="?", default=".", help="Directory to scan (default: current directory).")
     p_scan.set_defaults(func=cmd_scan)
 
-    p_bal = sub.add_parser("balance", help="Check available credit balance.")
-    p_bal.set_defaults(func=cmd_balance)
+    p_acc = sub.add_parser("account", aliases=["balance"], help="Check shared credit balance via GET /api/v1.0/account.")
+    p_acc.set_defaults(func=cmd_account)
 
-    p_est = sub.add_parser("estimate", help="Estimate exact credit cost for remove_background.")
-    p_est.set_defaults(func=cmd_estimate)
-
-    p_cut = sub.add_parser("cutout", help="Remove background from a local file or HTTPS image URL.")
+    p_cut = sub.add_parser("cutout", help="Remove background via POST /api/v1.0/removebg.")
     p_cut.add_argument("source", help="Local PNG/JPEG/WebP path (<= 10 MB) or public https:// URL.")
-    p_cut.add_argument("-o", "--output", help="Optional output file path to download the transparent PNG.")
-    p_cut.add_argument("--wait-seconds", type=int, default=15, help="Initial server-side wait (0-15s, default 15).")
-    p_cut.add_argument("--timeout", type=int, default=90, help="Max total poll timeout in seconds (default 90).")
-    p_cut.add_argument("--idempotency-key", help="Optional 8-128 char idempotency key to prevent duplicate charges.")
+    p_cut.add_argument("-o", "--output", help="Output path for the transparent PNG.")
+    p_cut.add_argument("--size", default="auto", help="remove.bg size hint (always returns full-res PNG).")
+    p_cut.add_argument("--json", action="store_true", help="Request Accept: application/json (result_b64 response).")
+    p_cut.add_argument("--timeout", type=int, default=60, help="HTTP timeout in seconds (default 60; server waits up to 45s).")
+    p_cut.add_argument("--idempotency-key", help="Optional 8-128 char Idempotency-Key header to prevent duplicate charges.")
     p_cut.set_defaults(func=cmd_cutout)
     return parser
 

@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 1. Verify handshake (no API key required)
-curl -sS -X POST "https://iloveaiimg.com/api/mcp" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"curl-check","version":"1.0"}}}'
-echo ""
+# 1. Verify live endpoints without an API key (expects HTTP 401 JSON errors[])
+curl -sS -w "\nHTTP %{http_code}\n" -X POST "https://iloveaiimg.com/api/v1.0/removebg"
+curl -sS -w "\nHTTP %{http_code}\n" "https://iloveaiimg.com/api/v1.0/account"
 
-# 2. Remove background (requires ILOVEAIIMG_API_KEY)
-if [[ -n "${ILOVEAIIMG_API_KEY:-}" && -n "${1:-}" ]]; then
-  curl -sS -X POST "https://iloveaiimg.com/api/mcp" \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    -H "Authorization: Bearer ${ILOVEAIIMG_API_KEY}" \
-    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"remove_background\",\"arguments\":{\"image\":{\"image_url\":\"$1\"},\"wait_seconds\":15}}}"
+# 2. Check credit balance (requires ILOVEAIIMG_API_KEY=sk_...)
+if [[ -n "${ILOVEAIIMG_API_KEY:-}" ]]; then
+  echo "--- Account ---"
+  curl -sS "https://iloveaiimg.com/api/v1.0/account" \
+    -H "X-Api-Key: ${ILOVEAIIMG_API_KEY}"
   echo ""
+fi
+
+# 3. Cut out local file -> transparent PNG
+if [[ -n "${ILOVEAIIMG_API_KEY:-}" && -n "${1:-}" ]]; then
+  OUT="${2:-output.png}"
+  curl -sS -X POST "https://iloveaiimg.com/api/v1.0/removebg" \
+    -H "X-Api-Key: ${ILOVEAIIMG_API_KEY}" \
+    -F "image_file=@$1" \
+    -F "size=auto" \
+    -o "$OUT" \
+    -D - | head -n 20
+  echo "Saved $OUT"
 fi
